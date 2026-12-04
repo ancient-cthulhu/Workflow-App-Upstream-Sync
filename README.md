@@ -166,14 +166,18 @@ A GitHub App version (installation tokens per org from an App ID and private key
 
 | File | Contents |
 |---|---|
-| `report.md` | One row per org (result, PR, counts). Then each distinct fix and check once, with the orgs it hits. Then each distinct set of not-applied upstream changes once, with its orgs (`N1`, `N2`, ...) |
-| `N<n>.diff` | Each not-applied set as a diff |
-| `report.json` | Everything above per org, for scripts |
+| `report.md` | One row per org: result, PR and its **To do** ids (orgs with nothing to do are collapsed). Then each distinct item once, largest first, with the orgs it hits: `F1`… fix before merging, `C1`… check, `N1`… an upstream change not applied, as a diff |
+| `actions.csv` | One row per org and id (`org, id, kind, file, item, pr`), to filter or assign in a spreadsheet |
+| `N<n>.diff` | Each upstream change not applied |
+| `files/<org>/<path>` | Each org's customized file as its PR leaves it, to apply `N` changes to; each `N` links one |
+| `report.json` | Every field per org (including `todo`), plus the `items` list |
 | `<org>.patch` | The change the PR makes (`git apply`-able); `<org>.revert.patch` with `--revert` |
+
+An `N` item is keyed on upstream's change alone, so orgs that customized the same file differently share it when they're missing the same change. Work through the report by id: decide once, apply to the listed orgs.
 
 ## Limitations
 
-- Customized files don't get upstream's other changes (new steps, changed scripts, `container:` and so on). That's the price of never breaking them; apply what you need from the PR's list. The report groups identical sets across orgs so each is decided once.
+- Customized files don't get upstream's other changes (new steps, changed scripts, `container:` and so on). That's the price of never breaking them; apply what you need from the PR's list. The report shows each change once with the orgs missing it.
 - Customized means "content upstream never had at that path". A file with only line-ending changes counts as not customized.
 - Auto-merge only qualifies `ready` PRs, so orgs with customized files that upstream also changed are never auto-merged.
 - GitHub Enterprise Server isn't supported (GitHub.com and GHE.com are).

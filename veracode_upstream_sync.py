@@ -18,6 +18,7 @@ import base64
 import collections
 import concurrent.futures as cf
 import copy
+import csv
 import dataclasses
 import datetime as dt
 import difflib
@@ -1057,6 +1058,7 @@ def plan_repo(auth: Auth, up: Upstream, org: str, args, inputs: ActionInputs) ->
             del plan.writes[p]
             plan.notes.append(f"`{p}`: upstream removed it, kept because your customized files use it")
 
+    plan._kept_texts = kept_texts
     if not plan.writes:
         plan.status, plan.detail = "up-to-date", "nothing to change"
         return plan
@@ -1592,6 +1594,55 @@ def revert_body(plan: Plan, pr: dict, sha10: str) -> str:
 ORDER = ["fix-first", "error", "review", "ready", "revert", "reverted", "pr-open", "up-to-date", "skipped"]
 
 
+def split_hunks(diff: str) -> list[str]:
+    """A not-applied diff as one entry per upstream change (hunk body, without its @@ line)."""
+    out, cur = [], []
+    for ln in diff.splitlines():
+        if ln.startswith("@@"):
+            if cur:
+                out.append(NL.join(cur))
+            cur = []
+        else:
+            cur.append(ln)
+    if cur:
+        out.append(NL.join(cur))
+    return out
+
+
+def _cell(value: str) -> str:
+    """CSV cell a spreadsheet won't run as a formula."""
+    return "'" + value if value[:1] in ("=", "+", "-", "@") else value
+
+
+def issues(plans: list[Plan]) -> tuple[list[tuple], dict[str, list[str]]]:
+    """Each distinct problem once, largest first, with an id: F fix before merging, C check, N upstream
+    changes not applied. N is keyed on each upstream change (whatever else the org customized), then the
+    changes to one file that the same orgs lack are one item. Returns ([(id, kind, file, text, orgs)], org -> ids)."""
+    groups: dict[tuple, list[str]] = collections.defaultdict(list)
+    hunks: dict[tuple, set] = {}
+    for p in plans:
+        for x in p.fix:
+            groups[("F", "", x)].append(p.org)
+        for x in p.check:
+            groups[("C", "", x)].append(p.org)
+        for f, d in p.not_applied.items():
+            for h in dict.fromkeys(split_hunks(d)):
+                hunks.setdefault((f, h), set()).add(p.org)
+    same: dict[tuple, list[str]] = {}
+    for (f, h), orgs in hunks.items():
+        same.setdefault((f, frozenset(orgs)), []).append(h)
+    for (f, orgs), hs in same.items():
+        groups[("N", f, (NL + "@@" + NL).join(hs))] = list(orgs)
+    out, ids = [], collections.defaultdict(list)
+    for kind in "FCN":
+        mine = sorted(((k, v) for k, v in groups.items() if k[0] == kind), key=lambda x: (-len(x[1]), x[0]))
+        for n, ((_, f, text), orgs) in enumerate(mine, 1):
+            out.append((f"{kind}{n}", kind, f, text, sorted(set(orgs), key=_natural)))
+            for o in set(orgs):
+                ids[o].append(f"{kind}{n}")
+    return out, ids
+
+
 def write_report(plans: list[Plan], up: Upstream | None, out: Path, args) -> Path:
     out.mkdir(parents=True, exist_ok=True)
     by = collections.defaultdict(list)
@@ -1600,7 +1651,11 @@ def write_report(plans: list[Plan], up: Upstream | None, out: Path, args) -> Pat
     when = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     mode = "changes made" if args.apply else "dry run, nothing changed (add --apply to make the changes)"
     counts = ", ".join(f"{len(by[s])} {s}" for s in ORDER if by[s])
-    what = "Revert of the last update" if args.revert else f"Upstream `{up.ref}` at `{up.sha[:7]}`"
+    if args.revert:
+        what = "Revert of the last update"
+    else:
+        what = f"Upstream `{up.sha[:7]}`" if up.sha.startswith(up.ref) else f"Upstream `{up.ref}` at `{up.sha[:7]}`"
+    found, todo = issues(plans)
     am = any(p.auto_merge for p in plans)
     lines = [
         "# Veracode upstream update",
@@ -1608,66 +1663,123 @@ def write_report(plans: list[Plan], up: Upstream | None, out: Path, args) -> Pat
         f"{what}, {when}, {mode}.",
         f"{len(plans)} repos: {counts}.",
         "",
-        "| Org | Result | PR | Fix first | Not applied |" + (" Auto-merge |" if am else ""),
-        "|---|---|---|---:|---:|" + ("---|" if am else ""),
     ]
-    for p in sorted(plans, key=lambda p: (ORDER.index(p.status) if p.status in ORDER else 9, p.org.lower())):
+    n = {k: sum(1 for i in found if i[1] == k) for k in "FCN"}
+    parts = [
+        f"{n['F']} to fix before merging (F)",
+        f"{n['C']} to check (C)",
+        f"{n['N']} upstream changes not applied (N)",
+    ]
+    if any(n.values()):
+        lines += ["Distinct items: " + ", ".join(x for x, c in zip(parts, n.values()) if c) + ".", ""]
+
+    def row(p: Plan) -> str:
         link = f"[PR]({p.pr})" if p.pr else ""
-        row = f"| {p.org} | {p.detail or p.status} | {link} | {len(p.fix) or ''} | {len(p.not_applied) or ''} |"
+        cells = [p.org, p.detail or p.status, link, " ".join(sorted(todo.get(p.org, []), key=_id_order))]
         if am:
             a = p.auto_merge
-            row += f" {a.get('status', '')}{': ' + a['reason'] if a.get('reason') and a.get('status') != 'enabled' else ''} |"
-        lines.append(row)
-    lines.append("")
+            reason = (
+                f": {a['reason']}" if a.get("reason") and a.get("status") not in ("enabled", "would-enable") else ""
+            )
+            cells.append(f"{a.get('status', '')}{reason}")
+        return "| " + " | ".join(cells) + " |"
 
-    def grouped(items_of):
-        g = collections.defaultdict(list)
-        for p in plans:
-            for item in items_of(p):
-                g[item].append(p.org)
-        return sorted(g.items(), key=lambda x: (-len(x[1]), x[0]))
+    head = "| Org | Result | PR | To do |" + (" Auto-merge |" if am else "")
+    sep = "|---|---|---|---|" + ("---|" if am else "")
+    ordered = sorted(plans, key=lambda p: (ORDER.index(p.status) if p.status in ORDER else 9, _natural(p.org)))
+    quiet = [p for p in ordered if p.status in ("up-to-date", "skipped") and not todo.get(p.org)]
+    active = [p for p in ordered if p not in quiet]
+    if active:
+        lines += [head, sep, *(row(p) for p in active), ""]
+    if quiet:
+        lines += [f"<details><summary>Nothing to do: {len(quiet)} repos</summary>", "", head, sep]
+        lines += [*(row(p) for p in quiet), "", "</details>", ""]
 
-    for title, items_of in (("Fix before merging", lambda p: p.fix), ("Check", lambda p: p.check)):
-        if found := grouped(items_of):
+    files = out / "files"
+    for title, kind in (("Fix before merging", "F"), ("Check", "C")):
+        items = [i for i in found if i[1] == kind]
+        if items:
             lines += [f"## {title}", ""]
-            lines += [f"- {item} ({len(orgs)}: {', '.join(sorted(orgs))})" for item, orgs in found] + [""]
-    skipped = grouped(lambda p: list(p.not_applied.items()))
-    if skipped:
+            lines += [f"- **{i}** {text} ({len(orgs)}: {', '.join(orgs)})" for i, _, _, text, orgs in items] + [""]
+    changes = [i for i in found if i[1] == "N"]
+    if changes:
         lines += [
-            f"## Upstream changes not applied: {len(skipped)} distinct",
+            "## Upstream changes not applied",
             "",
-            "Each set is shown once with the orgs that have it. Decide once, then apply it to those orgs.",
+            "Each change once, with the orgs whose customized file doesn't have it. Apply it by hand where you want it.",
             "",
         ]
-        for n, ((f, d), orgs) in enumerate(skipped, 1):
-            r = risky(d)
+        for i, _, f, text, orgs in changes:
+            r = risky(text)
+            example = f"files/{orgs[0]}/{f}"
+            k = text.count(NL + "@@" + NL) + 1
+            changed = sum(1 for ln in text.splitlines() if ln[:1] in "+-")
             lines += [
-                f"### N{n}. `{f}` ({len(orgs)} orgs)" + (f", risky: {', '.join(r)}" if r else ""),
+                f"### {i}. `{f}` ({len(orgs)} orgs), {k} change{'s' * (k > 1)}"
+                + (f", risky: {', '.join(r)}" if r else ""),
                 "",
-                f"Orgs: {', '.join(sorted(orgs))}",
-                "",
-                "```diff",
-                d,
-                "```",
+                f"Orgs: {', '.join(orgs)}. Example file: [{example}]({urllib.parse.quote(example)})",
                 "",
             ]
-            (out / f"N{n}.diff").write_text(d + NL, encoding="utf-8", newline="")
-    notes = grouped(lambda p: [x for x in p.notes if x.startswith(("PR follow-up", "could not"))])
+            block = ["```diff", text, "```", ""]
+            if changed > 40:
+                block = [f"<details><summary>diff ({changed} changed lines, also in {i}.diff)</summary>", "", *block]
+                block += ["</details>", ""]
+            lines += block
+            (out / f"{i}.diff").write_text(text + NL, encoding="utf-8", newline="")
+        for p in plans:  # each org's customized file as the PR leaves it, to edit
+            for f in p.not_applied:
+                text = getattr(p, "_kept_texts", {}).get(f)
+                if text is not None:
+                    dest = files / p.org / f
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_text(text, encoding="utf-8", newline="")
+    notes = collections.defaultdict(list)
+    for p in plans:
+        for x in p.notes:
+            if x.startswith(("PR follow-up", "could not")):
+                notes[x].append(p.org)
     if notes:
-        lines += ["## Follow-ups that failed", "", *(f"- {x} ({', '.join(sorted(o))})" for x, o in notes), ""]
+        lines += ["## Follow-ups that failed", "", *(f"- {x} ({', '.join(sorted(o))})" for x, o in notes.items()), ""]
     errors = [p for p in plans if p.status == "error"]
     if errors:
         lines += ["## Errors", "", *(f"- {p.org}: {p.detail}" for p in errors), ""]
     report = out / "report.md"
     report.write_text(NL.join(lines), encoding="utf-8", newline="")
+
+    pr_of = {p.org: p.pr for p in plans}
+    kinds = {"F": "fix before merging", "C": "check", "N": "upstream change not applied"}
+    with (out / "actions.csv").open("w", encoding="utf-8", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(["org", "id", "kind", "file", "item", "pr"])
+        for i, kind, f, text, orgs in found:
+            item = (
+                text
+                if kind != "N"
+                else f"apply {i}.diff" + (f" (risky: {', '.join(risky(text))})" if risky(text) else "")
+            )
+            for o in orgs:
+                w.writerow([_cell(x) for x in (o, i, kinds[kind], f, item, pr_of.get(o, ""))])
+
     data = [{k: v for k, v in dataclasses.asdict(p).items() if k not in ("writes", "diffs")} for p in plans]
-    head = {"upstream": up.sha if up else None, "version": __version__, "applied": args.apply}
-    (out / "report.json").write_text(json.dumps({**head, "repos": data}, indent=2), encoding="utf-8")
+    for d in data:
+        d["todo"] = sorted(todo.get(d["org"], []), key=_id_order)
+    meta = {"upstream": up.sha if up else None, "version": __version__, "applied": args.apply}
+    items = [{"id": i, "kind": kinds[k], "file": f, "item": t, "orgs": o} for i, k, f, t, o in found]
+    (out / "report.json").write_text(json.dumps({**meta, "items": items, "repos": data}, indent=2), encoding="utf-8")
     for p in plans:
         if p.diffs:
             name = f"{p.org}.revert.patch" if args.revert else f"{p.org}.patch"
             (out / name).write_text("".join(p.diffs.values()), encoding="utf-8", newline="")
     return report
+
+
+def _natural(name: str) -> list:
+    return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", name)]
+
+
+def _id_order(i: str) -> tuple:
+    return ("FCN".index(i[0]), int(i[1:]))
 
 
 # --------------------------------------------------------------------------- main
