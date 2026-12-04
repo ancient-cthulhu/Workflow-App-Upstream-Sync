@@ -1,8 +1,8 @@
 # Veracode Workflow Integration - Upstream Sync
 
-Updates the `veracode` repo in each of your GitHub organizations to the latest [veracode/github-actions-integration](https://github.com/veracode/github-actions-integration), one pull request per org, without breaking the changes you made to it.
+> **Community tool.** Not an official Veracode product and not supported by Veracode.
 
-> Community tool, not an official Veracode product. Not supported by Veracode.
+Updates the `veracode` repo in each of your GitHub organizations to the latest [veracode/github-actions-integration](https://github.com/veracode/github-actions-integration), one pull request per org, without breaking the changes you made to it.
 
 ---
 
@@ -73,11 +73,11 @@ The last synced upstream commit is recorded in `.veracode-upstream-sync.json`. R
 | `fix-first` | Something would break a scan (listed). The PR is a draft labeled `needs-work` |
 | `pr-open` | The PR for this upstream commit is already open |
 | `up-to-date` | Already on this upstream commit (or a newer one), or nothing to change |
-| `skipped` | No repo, archived, no push access, or this update was merged or declined before (`--force` proposes it again) |
+| `skipped` | No repo, empty, archived, disabled, no push access, App not installed/suspended, or this update was merged or declined before (`--force` proposes it again) |
 | `error` | That org failed; the others still ran |
 | `revert`, `reverted` | `--revert`: planned (dry run), or done |
 
-Exit code `0`, `1` if any org errored, `2` on setup errors (credentials, missing token scopes, upstream unreadable), `130` on Ctrl-C.
+Exit code `0`, `1` if any org errored, `2` on setup or auth (`401`) errors (credentials, missing token scopes, upstream unreadable), `130` on Ctrl-C (`SIGINT`), `143` on `SIGTERM`. On `SIGINT`, `SIGTERM`, or HTTP `401`, any completed orgs are flushed atomically to `--out` so you can continue with `--resume-from`.
 
 ## The pull request
 
@@ -144,10 +144,12 @@ Later runs skip a reverted or declined upstream commit; `--force` proposes it ag
 | `--assign-drafts USER ...` | Assign PRs that need fixes |
 | `--repo-name NAME` | Integration repo name. Default `veracode` |
 | `--out DIR` | Report folder. Default `upstream-report` |
+| `--resume-from PATH` | Prior `report.json` (or report folder); skips orgs with terminal outcomes and preserves prior entries |
 | `--api URL` | GitHub Enterprise Cloud with data residency: `https://api.SUBDOMAIN.ghe.com` |
 | `--workers N` | Orgs processed in parallel, 1 to 16. Default 4 |
+| `--version` | Show version and exit |
 
-3.x flag names still work: `--dry-run` (now the default), `--upstream-ref`, `--out-dir`, `--api-base`.
+3.x flag names still work: `--dry-run` (now the default; cannot be combined with `--apply`), `--upstream-ref`, `--out-dir`, `--api-base`. In dry-run mode all mutating API calls are blocked at the HTTP client layer.
 
 ## Credentials
 
@@ -223,4 +225,4 @@ An `N` item is keyed on upstream's change alone, so orgs that customized the sam
 
 - Dry run is the default; `--apply` makes changes.
 - Customized files are no longer 3-way merged, so there are no conflicts. Upstream changes that 3.x merged into them are listed instead.
-- Removed: `--adopt-new-defaults` (changed defaults show as not applied), `--report` (the report always goes to `--out`), `--branch-prefix`, `--title`, `--git-timeout`, `-v`, the CSV report and effort levels.
+- Removed: `--adopt-new-defaults` (changed defaults show as not applied), `--report` (the report always goes to `--out`), `--branch-prefix`, `--title`, `--git-timeout`, `-v`, the 3.x per-repo CSV report (replaced by `actions.csv`), and effort levels.

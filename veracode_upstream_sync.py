@@ -24,12 +24,17 @@ import csv
 import dataclasses
 import datetime as dt
 import difflib
+import email.utils
 import fnmatch
 import hashlib
+import html
+import http.client
+import io
 import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -68,6 +73,93 @@ VERACODE_TIP = " (adding `veracode/*` to the allowed actions covers every Veraco
 RISKY_KEYS = ("container", "runs-on", "shell", "services", "needs", "permissions", "secrets", "env", "if")
 DIFF_LIMIT = 12000  # characters of not-applied diff per file in a PR body
 NL = "\n"
+UTC = dt.timezone(dt.timedelta(0))
+ORG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
+REPO_RE = re.compile(r"^[A-Za-z0-9._-]{1,100}$")
+SAFE_SEG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+TERMINAL_STATUSES = frozenset(
+    {"ready", "review", "fix-first", "pr-open", "up-to-date", "skipped", "revert", "reverted"}
+)
+_INSTALL_TOKEN_RE = re.compile(r"^/app/installations/\d+/access_tokens$")
+_GQL_MUTATION_RE = re.compile(r"(^|\s)mutation\b")
+
+
+def _valid_org(name: str) -> bool:
+    return bool(ORG_RE.fullmatch(name)) and ".." not in name
+
+
+def _valid_repo(name: str) -> bool:
+    return bool(REPO_RE.fullmatch(name)) and name not in (".", "..") and ".." not in name
+
+
+def _q_ref(ref: str) -> str:
+    return urllib.parse.quote(ref, safe="/")
+
+
+def _urlopen(req_or_url, timeout: int):
+    url = req_or_url.full_url if isinstance(req_or_url, urllib.request.Request) else str(req_or_url)
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "https" or not parsed.netloc or any(c.isspace() for c in url):
+        raise GitHubError(0, f"refused non-HTTPS URL: {parsed.scheme or 'missing scheme'}")
+    return urllib.request.urlopen(req_or_url, timeout=timeout)  # nosec B310
+
+
+def _retry_after(value: str | None) -> int:
+    if not value:
+        return 0
+    s = value.strip()
+    try:
+        return max(0, int(float(s)))
+    except ValueError:
+        pass
+    try:
+        when = email.utils.parsedate_to_datetime(s)
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=UTC)
+        return max(0, int(when.timestamp() - time.time()))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _fence(text: str) -> str:
+    longest = max((len(m) for m in re.findall(r"`+", text)), default=0)
+    return "`" * max(3, longest + 1)
+
+
+def _md_cell(text: str) -> str:
+    return text.replace("\r", " ").replace("\n", " ").replace("|", r"\|")
+
+
+def _safe_child(base: Path, *parts: str) -> Path:
+    root = base.resolve()
+    cur = root
+    for part in parts:
+        if not part or "\x00" in part or "\\" in part:
+            raise ValueError(f"unsafe path segment: {part!r}")
+        for seg in part.split("/"):
+            if seg in ("", ".", "..") or ":" in seg:
+                raise ValueError(f"unsafe path segment: {part!r}")
+            cur = cur / seg
+    resolved = cur.resolve()
+    if not resolved.is_relative_to(root):
+        raise ValueError(f"path escapes output directory: {parts!r}")
+    return cur
+
+
+def _write_atomic(path: Path, content: str, newline: str | None = "") -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline=newline) as fh:
+            fh.write(content)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 # --------------------------------------------------------------------------- GitHub
@@ -78,22 +170,62 @@ class GitHubError(RuntimeError):
 
 
 class GitHub:
-    """Small REST client: JSON in/out, waits out rate limits, retries server errors."""
+    """Small REST client: JSON in/out, waits out rate limits, paces writes, retries server errors."""
 
-    def __init__(self, token_for, api: str = "https://api.github.com"):
+    def __init__(
+        self,
+        token_for,
+        api: str = "https://api.github.com",
+        read_only: bool = False,
+        on_unauthorized=None,
+        write_interval: float = 1.0,
+    ):
         self.token_for, self.api = token_for, api.rstrip("/")
+        self.read_only = read_only
+        self.on_unauthorized = on_unauthorized
+        self.write_interval = write_interval
         self.calls = 0
         self._lock = threading.Lock()
+        self._write_next: dict[str, float] = {}
 
-    def req(self, method: str, path: str, org: str | None = None, body=None, token: str | None = None, raw=False):
+    def _is_write(self, method: str, path: str, body) -> bool:
+        m = method.upper()
+        if m in ("GET", "HEAD"):
+            return False
+        rel = path.removeprefix(self.api)
+        if m == "POST" and _INSTALL_TOKEN_RE.fullmatch(rel):
+            return False
+        if m == "POST" and rel == "/graphql":
+            q = (body or {}).get("query", "") if isinstance(body, dict) else ""
+            return bool(_GQL_MUTATION_RE.search(q))
+        return True
+
+    def _pace_write(self, scope: str) -> None:
+        if self.write_interval <= 0:
+            return
+        with self._lock:
+            now = time.monotonic()
+            slot = max(now, self._write_next.get(scope, 0.0))
+            self._write_next[scope] = slot + self.write_interval
+            wait = slot - now
+        if wait > 0:
+            time.sleep(wait)
+
+    def req(self, method: str, path: str, org: str | None = None, body=None, token=None, raw=False):
         url = path if path.startswith("https://") else self.api + path
+        is_write = self._is_write(method, path, body)
+        if self.read_only and is_write:
+            raise GitHubError(0, f"refused write {method} {path} in dry-run (read-only) mode")
         data = json.dumps(body).encode() if body is not None else None
+        retried_auth = False
         for attempt in range(6):
+            if is_write:
+                self._pace_write(org.lower() if (org and self.on_unauthorized) else "__global__")
             r = urllib.request.Request(url, data=data, method=method)
             r.add_header("Accept", "application/vnd.github+json")
             r.add_header("X-GitHub-Api-Version", "2022-11-28")
             r.add_header("User-Agent", f"veracode-upstream-sync/{__version__}")
-            tok = token or self.token_for(org)
+            tok = token() if callable(token) else (token or self.token_for(org))
             if tok:
                 r.add_header("Authorization", f"Bearer {tok}")
             if data is not None:
@@ -101,17 +233,31 @@ class GitHub:
             with self._lock:
                 self.calls += 1
             try:
-                with urllib.request.urlopen(r, timeout=60) as resp:
+                with _urlopen(r, timeout=60) as resp:
                     text = resp.read()
                     return text if raw else (json.loads(text) if text else None)
             except urllib.error.HTTPError as e:
                 msg = e.read().decode(errors="replace")
+                if e.code == 401 and token is None and org is not None and self.on_unauthorized and not retried_auth:
+                    self.on_unauthorized(org)
+                    retried_auth = True
+                    continue
                 remaining, reset = e.headers.get("x-ratelimit-remaining"), e.headers.get("x-ratelimit-reset")
-                limited = e.code == 429 or (e.code == 403 and ("rate limit" in msg.lower() or remaining == "0"))
+                low = msg.lower()
+                limited = e.code == 429 or (
+                    e.code == 403 and ("rate limit" in low or "abuse" in low or remaining == "0")
+                )
                 if limited and attempt < 5:
-                    wait = int(e.headers.get("retry-after") or 0) or (
-                        int(reset) - int(time.time()) + 2 if reset else 60
-                    )
+                    retry_after = _retry_after(e.headers.get("retry-after"))
+                    if retry_after > 0:
+                        wait = retry_after
+                    elif remaining == "0" and reset:
+                        try:
+                            wait = int(reset) - int(time.time()) + 2
+                        except ValueError:
+                            wait = 60
+                    else:
+                        wait = min(60 * (2**attempt), 300)
                     time.sleep(min(max(wait, 5), 900))
                     continue
                 if e.code >= 500 and method == "GET" and attempt < 5:
@@ -122,7 +268,7 @@ class GitHub:
                 except (ValueError, AttributeError):
                     pass
                 raise GitHubError(e.code, str(msg)[:300]) from None
-            except (urllib.error.URLError, TimeoutError) as e:
+            except (urllib.error.URLError, TimeoutError, http.client.HTTPException, OSError) as e:
                 if method == "GET" and attempt < 5:
                     time.sleep(2**attempt)
                     continue
@@ -152,29 +298,39 @@ class Auth:
     """A token per org: GitHub App installation tokens (GITHUB_APP_ID + GITHUB_APP_PRIVATE_KEY),
     else GH_TOKEN / GITHUB_TOKEN / the `gh auth login` session."""
 
-    def __init__(self, api: str):
+    def __init__(self, api: str, read_only: bool = False):
         self.app_id = (os.environ.get("GITHUB_APP_ID") or "").strip()
         key = os.environ.get("GITHUB_APP_PRIVATE_KEY") or ""
         self.token = None
         self.cache: dict[str, tuple[str, float]] = {}
         self.lock = threading.Lock()
+        self._org_locks: dict[str, threading.Lock] = {}
         if self.app_id or key:
             if not (self.app_id and key):
                 print(
                     "Set both GITHUB_APP_ID and GITHUB_APP_PRIVATE_KEY (or neither, to use a token).", file=sys.stderr
                 )
                 raise SystemExit(2)
-            if os.path.isfile(key.strip()):
-                key = Path(key.strip()).read_text(encoding="utf-8")
+            if "PRIVATE KEY" not in key:
+                stripped = key.strip()
+                try:
+                    if stripped and os.path.isfile(stripped):
+                        key = Path(stripped).read_text(encoding="utf-8")
+                except (OSError, ValueError):
+                    pass
             self.key = key.replace("\\n", "\n")
             if "PRIVATE KEY" not in self.key:
                 print("GITHUB_APP_PRIVATE_KEY must be a PEM private key or the path to a .pem file.", file=sys.stderr)
                 raise SystemExit(2)
             try:
-                import jwt  # noqa: F401  (PyJWT)
+                import jwt
+                from jwt.algorithms import has_crypto
             except ImportError:
                 print('GitHub App auth needs PyJWT: pip install "PyJWT[crypto]>=2.15.1"', file=sys.stderr)
                 raise SystemExit(2) from None
+            if not has_crypto or not hasattr(jwt, "encode"):
+                print('GitHub App auth needs PyJWT[crypto]: pip install "PyJWT[crypto]>=2.15.1"', file=sys.stderr)
+                raise SystemExit(2)
         else:
             self.token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or _gh_token()
             if not self.token:
@@ -183,7 +339,12 @@ class Auth:
                     file=sys.stderr,
                 )
                 raise SystemExit(2)
-        self.gh = GitHub(self.for_org, api)
+        self.gh = GitHub(
+            self.for_org,
+            api,
+            read_only=read_only,
+            on_unauthorized=self.invalidate if self.is_app else None,
+        )
 
     @property
     def is_app(self) -> bool:
@@ -195,20 +356,38 @@ class Auth:
         now = int(time.time())
         try:
             return jwt.encode({"iat": now - 60, "exp": now + 540, "iss": self.app_id}, self.key, algorithm="RS256")
-        except (ValueError, TypeError, jwt.PyJWTError) as e:
+        except (ValueError, TypeError, NotImplementedError, jwt.PyJWTError) as e:
             raise GitHubError(0, f"can't sign with GITHUB_APP_PRIVATE_KEY: {e}") from None
+
+    def invalidate(self, org: str) -> None:
+        with self.lock:
+            self.cache.pop(org.lower(), None)
+
+    def _org_lock(self, key: str) -> threading.Lock:
+        with self.lock:
+            lk = self._org_locks.get(key)
+            if lk is None:
+                lk = threading.Lock()
+                self._org_locks[key] = lk
+            return lk
 
     def for_org(self, org: str | None) -> str | None:
         if not self.is_app:
             return self.token
         if org is None:
             return None  # public reads
+        key = org.lower()
         with self.lock:
-            tok, exp = self.cache.get(org.lower(), ("", 0))
+            tok, exp = self.cache.get(key, ("", 0.0))
             if tok and exp - time.time() > 600:
                 return tok
+        with self._org_lock(key):
+            with self.lock:
+                tok, exp = self.cache.get(key, ("", 0.0))
+                if tok and exp - time.time() > 600:
+                    return tok
             try:
-                inst = self.gh.req("GET", f"/orgs/{org}/installation", token=self._jwt())
+                inst = self.gh.req("GET", f"/orgs/{_q(org)}/installation", token=self._jwt)
             except GitHubError as e:
                 if e.status == 404:
                     raise GitHubError(0, "the GitHub App isn't installed on this org", skip=True) from None
@@ -217,23 +396,27 @@ class Auth:
                         401, f"{e} (check GITHUB_APP_ID matches the private key, and the clock)"
                     ) from None
                 raise
+            if not isinstance(inst, dict) or not inst.get("id"):
+                raise GitHubError(0, "unexpected installation response from GitHub")
             if inst.get("suspended_at"):
                 raise GitHubError(0, "the GitHub App is suspended on this org", skip=True)
-            data = self.gh.req("POST", f"/app/installations/{inst['id']}/access_tokens", token=self._jwt())
-            expires = dt.datetime.fromisoformat(data["expires_at"].replace("Z", "+00:00")).timestamp()
-            self.cache[org.lower()] = (data["token"], expires)
+            data = self.gh.req("POST", f"/app/installations/{inst['id']}/access_tokens", token=self._jwt)
+            exp_s = data["expires_at"]
+            exp_s = f"{exp_s[:-1]}+00:00" if exp_s.endswith("Z") else exp_s
+            expires = dt.datetime.fromisoformat(exp_s).timestamp()
+            with self.lock:
+                self.cache[key] = (data["token"], expires)
             return data["token"]
 
     def all_orgs(self) -> list[str]:
         if not self.is_app:
             return sorted(o["login"] for o in self.gh.pages("/user/orgs"))
-        out, page = [], 1
-        while True:
-            data = self.gh.req("GET", f"/app/installations?per_page=100&page={page}", token=self._jwt())
+        out = []
+        for page in range(1, 1000):
+            data = self.gh.req("GET", f"/app/installations?per_page=100&page={page}", token=self._jwt) or []
             out += data
             if len(data) < 100:
                 break
-            page += 1
         return sorted(i["account"]["login"] for i in out if i.get("target_type") == "Organization")
 
     def missing_scopes(self) -> list[str]:
@@ -242,9 +425,9 @@ class Auth:
             return []
         r = urllib.request.Request(self.gh.api + "/user", headers={"Authorization": f"Bearer {self.token}"})
         try:
-            with urllib.request.urlopen(r, timeout=30) as resp:
+            with _urlopen(r, timeout=30) as resp:
                 header = resp.headers.get("X-OAuth-Scopes")
-        except (urllib.error.URLError, TimeoutError):
+        except (urllib.error.URLError, TimeoutError, GitHubError, OSError):
             return []
         if header is None:
             return []
@@ -254,30 +437,35 @@ class Auth:
 
 def _gh_token() -> str | None:
     try:
-        p = subprocess.run(["gh", "auth", "token"], capture_output=True, text=True, encoding="utf-8", timeout=20)
-        return p.stdout.strip() or None
+        p = subprocess.run(
+            ["gh", "auth", "token"], check=False, capture_output=True, text=True, encoding="utf-8", timeout=20
+        )
+        return p.stdout.strip() or None if p.returncode == 0 else None
     except (OSError, subprocess.SubprocessError):
         return None
 
 
 # --------------------------------------------------------------------------- upstream (local clone)
 def git(cwd, *args, binary=False) -> str | bytes:
-    p = subprocess.run(["git", *args], cwd=cwd, capture_output=True, timeout=600)
+    p = subprocess.run(["git", *args], check=False, cwd=cwd, capture_output=True, timeout=600)
     if p.returncode:
-        raise RuntimeError(f"git {' '.join(args[:2])}: {p.stderr.decode(errors='replace').strip()[-300:]}")
+        err = re.sub(r"https://[^@\s]+@", "https://***@", p.stderr.decode(errors="replace").strip())
+        raise RuntimeError(f"git {' '.join(args[:2])}: {err[-300:]}")
     return p.stdout if binary else p.stdout.decode("utf-8", errors="replace")
 
 
 def blob_sha(data: bytes) -> str:
-    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+    return hashlib.sha1(b"blob %d\0" % len(data) + data, usedforsecurity=False).hexdigest()
 
 
 class Upstream:
     """Blobless clone of the upstream repo: every commit's file list, file contents on demand."""
 
     def __init__(self, url: str, ref: str, workdir: Path):
+        if ref.startswith("-") or any(c.isspace() for c in ref):
+            raise RuntimeError(f"invalid upstream ref: {ref!r}")
         self.url, self.dir = url, workdir / "upstream"
-        git(workdir, "clone", "--quiet", "--filter=blob:none", "--no-checkout", url, str(self.dir))
+        git(workdir, "clone", "--quiet", "--filter=blob:none", "--no-checkout", "--", url, str(self.dir))
         if ref == "latest-release":
             tags = [t for t in git(self.dir, "tag").split() if VERSION_RE.fullmatch(t)]
             if not tags:
@@ -317,7 +505,11 @@ class Upstream:
             return self._blobs[sha]
 
     def is_ancestor(self, a: str, b: str) -> bool:
-        p = subprocess.run(["git", "merge-base", "--is-ancestor", a, b], cwd=self.dir, capture_output=True, timeout=120)
+        if not (SHA_RE.fullmatch(a) and SHA_RE.fullmatch(b)):
+            return False
+        p = subprocess.run(
+            ["git", "merge-base", "--is-ancestor", a, b], check=False, cwd=self.dir, capture_output=True, timeout=120
+        )
         return p.returncode == 0
 
     def text(self, entry) -> str:
@@ -753,18 +945,28 @@ class ActionInputs:
                 return self.cache[key]
         parts = action.split("/")
         result = None
-        if len(parts) >= 2 and not action.startswith(("./", "docker://")):
-            repo, sub = "/".join(parts[:2]), "/".join(parts[2:])
+        safe_parts = (
+            len(parts) >= 2
+            and not action.startswith(("./", "docker://"))
+            and all(SAFE_SEG_RE.fullmatch(seg) and seg not in (".", "..") for seg in parts)
+            and bool(ref)
+            and ".." not in ref
+            and not any(c.isspace() for c in ref)
+        )
+        if safe_parts:
+            repo = f"{_q(parts[0])}/{_q(parts[1])}"
+            sub = "/".join(_q(seg) for seg in parts[2:])
             for name in ("action.yml", "action.yaml"):
                 path = f"{sub}/{name}" if sub else name
-                url = f"https://raw.githubusercontent.com/{repo}/{urllib.parse.quote(ref)}/{path}"
+                url = f"https://raw.githubusercontent.com/{repo}/{_q(ref)}/{path}"
+                req = urllib.request.Request(url, headers={"User-Agent": f"veracode-upstream-sync/{__version__}"})
                 try:
-                    with urllib.request.urlopen(url, timeout=30) as r:
+                    with _urlopen(req, timeout=30) as r:
                         doc = load_yaml(r.read().decode("utf-8", "replace"))[0]
                     inputs = doc.get("inputs") if isinstance(doc, dict) else None
                     result = inputs if isinstance(inputs, dict) else {}
                     break
-                except (urllib.error.URLError, TimeoutError, UnicodeDecodeError):
+                except (urllib.error.URLError, TimeoutError, UnicodeDecodeError, http.client.HTTPException, OSError, GitHubError):
                     continue
         with self.lock:
             self.cache[key] = result
@@ -1012,17 +1214,30 @@ def plan_repo(auth: Auth, up: Upstream, org: str, args, inputs: ActionInputs) ->
     try:
         repo = gh.req("GET", f"/repos/{plan.repo}", org)
     except GitHubError as e:
+        plan._auth_error = e.status == 401
         plan.status, plan.detail = _unreadable(e, args)
         return plan
     if repo.get("archived"):
         plan.status, plan.detail = "skipped", "repo is archived"
         return plan
+    if repo.get("disabled"):
+        plan.status, plan.detail = "skipped", "repo is disabled"
+        return plan
     if args.apply and not auth.is_app and repo.get("permissions") and not repo["permissions"].get("push"):
         plan.status, plan.detail = "skipped", "the token can't push to this repo"
         return plan
     plan.repo = repo.get("full_name") or plan.repo
-    branch = repo["default_branch"]
-    head = gh.req("GET", f"/repos/{plan.repo}/commits/{_q(branch)}", org)["sha"]
+    branch = repo.get("default_branch")
+    if not branch:
+        plan.status, plan.detail = "skipped", "repo is empty"
+        return plan
+    try:
+        head = gh.req("GET", f"/repos/{plan.repo}/commits/{_q(branch)}", org)["sha"]
+    except GitHubError as e:
+        if e.status == 409 or (e.status == 404 and ("empty" in str(e).lower() or repo.get("size") == 0)):
+            plan.status, plan.detail = "skipped", "repo is empty"
+            return plan
+        raise
     plan._default, plan._head, plan._pr = branch, head, None
     ours = get_tree(gh, plan, head)
     cache: dict[str, bytes] = {}
@@ -1033,7 +1248,8 @@ def plan_repo(auth: Auth, up: Upstream, org: str, args, inputs: ActionInputs) ->
     marker = None
     if MARKER in ours:
         try:
-            marker = json.loads(mine(MARKER)).get("commit")
+            raw_marker = json.loads(mine(MARKER)).get("commit")
+            marker = raw_marker if isinstance(raw_marker, str) and SHA_RE.fullmatch(raw_marker) else None
         except (ValueError, AttributeError):
             marker = None
     if marker == up.sha:
@@ -1049,7 +1265,8 @@ def plan_repo(auth: Auth, up: Upstream, org: str, args, inputs: ActionInputs) ->
     base = up.trees.get(plan.base, {})
 
     plan._branch = f"{BRANCH_PREFIX}{up.sha[:10]}"
-    same = gh.req("GET", f"/repos/{plan.repo}/pulls?state=all&head={_q(org)}:{_q(plan._branch)}", org) or []
+    owner = plan.repo.split("/", 1)[0]
+    same = gh.req("GET", f"/repos/{plan.repo}/pulls?state=all&head={_q(owner)}:{_q(plan._branch)}", org) or []
     open_now = next((pr for pr in same if pr["state"] == "open"), None)
     if open_now:
         plan._pr, plan.pr = open_now, open_now["html_url"]
@@ -1145,8 +1362,11 @@ def plan_repo(auth: Auth, up: Upstream, org: str, args, inputs: ActionInputs) ->
     def current_text(p):
         return _text(mine(p)) or ""
 
-    wf = lambda p: p.startswith(WORKFLOW_DIR) and p.endswith((".yml", ".yaml"))  # noqa: E731
-    calls = lambda p: wf(p) or (p.startswith(".github/actions/") and p.endswith((".yml", ".yaml")))  # noqa: E731
+    def wf(p):
+        return p.startswith(WORKFLOW_DIR) and p.endswith((".yml", ".yaml"))
+
+    def calls(p):
+        return wf(p) or (p.startswith(".github/actions/") and p.endswith((".yml", ".yaml")))
     after_paths = [p for p in set(ours) | set(final) if p not in plan.writes or plan.writes[p][1] is not None]
     for p in sorted(p for p in final if p.endswith((".yml", ".yaml"))):
         err = load_yaml(final_text(p))[1]
@@ -1200,8 +1420,10 @@ def pr_body(plan: Plan, up: Upstream) -> str:
     lines = [
         STATUS_LINE[plan.verdict],
         "",
-        f"Updates this repo to Veracode upstream [`{up.sha[:7]}`]({web}/commit/{up.sha}) "
-        f"(was `{plan.base[:7] or 'unknown'}`, {plan.base_how}).",
+        (
+            f"Updates this repo to Veracode upstream [`{up.sha[:7]}`]({web}/commit/{up.sha}) "
+            f"(was `{plan.base[:7] or 'unknown'}`, {plan.base_how})."
+        ),
         "",
     ]
     if plan.fix:
@@ -1220,15 +1442,18 @@ def pr_body(plan: Plan, up: Upstream) -> str:
         lines += [
             "### Upstream changes not applied",
             "",
-            "Upstream also changed these files, which you customized. Merging without these changes keeps "
-            "today's behaviour. Apply any you want by hand. Lines marked as risky change how steps run.",
+            (
+                "Upstream also changed these files, which you customized. Merging without these changes keeps "
+                "today's behaviour. Apply any you want by hand. Lines marked as risky change how steps run."
+            ),
             "",
         ]
         for p, d in plan.not_applied.items():
             r = risky(d)
-            title = f"<code>{p}</code>" + (f" (risky: {', '.join(r)})" if r else "")
+            title = f"<code>{html.escape(p)}</code>" + (f" (risky: {', '.join(r)})" if r else "")
             body = d if len(d) <= DIFF_LIMIT else d[:DIFF_LIMIT].rsplit(NL, 1)[0] + NL + "... (cut, see the report)"
-            lines += [f"<details><summary>{title}</summary>", "", "```diff", body, "```", "", "</details>", ""]
+            fence = _fence(body)
+            lines += [f"<details><summary>{title}</summary>", "", f"{fence}diff", body, fence, "", "</details>", ""]
     files = [("Updated", plan.updated), ("Added", plan.added), ("Removed", plan.removed)]
     if any(f for _, f in files):
         lines += ["<details><summary>Files updated from upstream</summary>", ""]
@@ -1281,11 +1506,11 @@ def push_branch(gh: GitHub, plan: Plan, branch: str, commit: str) -> None:
         gh.req("POST", f"/repos/{plan.repo}/git/refs", plan.org, {"ref": f"refs/heads/{branch}", "sha": commit})
         return
     except GitHubError as e:
-        if e.status != 422:
+        if e.status != 422 or "already exists" not in str(e).lower():
             raise
     if not tool_only(gh, plan, plan._head, branch):
         raise GitHubError(0, f"branch {branch} has commits from someone else; merge or close its PR, or delete it")
-    gh.req("PATCH", f"/repos/{plan.repo}/git/refs/heads/{branch}", plan.org, {"sha": commit, "force": True})
+    gh.req("PATCH", f"/repos/{plan.repo}/git/refs/heads/{_q_ref(branch)}", plan.org, {"sha": commit, "force": True})
 
 
 def follow_up(gh: GitHub, plan: Plan, number: int, args, labels: list[str], draft: bool, refresh=False) -> None:
@@ -1317,6 +1542,14 @@ def _delete_label(gh: GitHub, plan: Plan, number: int, label: str) -> None:
             raise
 
 
+MARK_READY_MUTATION = """mutation($id: ID!) {
+  markPullRequestReadyForReview(input: {pullRequestId: $id}) { pullRequest { isDraft } }
+}"""
+CONVERT_DRAFT_MUTATION = """mutation($id: ID!) {
+  convertPullRequestToDraft(input: {pullRequestId: $id}) { pullRequest { isDraft } }
+}"""
+
+
 def open_pr(auth: Auth, up: Upstream, plan: Plan, args) -> None:
     gh = auth.gh
     msg = f"Update Veracode integration to upstream {up.sha[:10]}\n\n{TRAILER}: {up.sha}\n"
@@ -1331,6 +1564,15 @@ def open_pr(auth: Auth, up: Upstream, plan: Plan, args) -> None:
             plan.org,
             {"title": title, "body": pr_body(plan, up)},
         )
+        was_draft = bool(pr.get("draft"))
+        node_id = pr.get("node_id") or plan._pr.get("node_id")
+        if node_id and was_draft != draft:
+            mut = CONVERT_DRAFT_MUTATION if draft else MARK_READY_MUTATION
+            err = _best_effort(lambda: gh.graphql(mut, {"id": node_id}, plan.org))
+            if err:
+                plan.notes.append(f"PR follow-up failed: could not update draft state: {err}")
+            else:
+                pr["draft"] = draft
     else:
         payload = {
             "title": title,
@@ -1363,7 +1605,9 @@ def open_pr(auth: Auth, up: Upstream, plan: Plan, args) -> None:
         plan.superseded.append(n)
         if tool_only(gh, plan, plan._head, old["head"]["ref"]):
             _best_effort(
-                lambda o=old: gh.req("DELETE", f"/repos/{plan.repo}/git/refs/heads/{o['head']['ref']}", plan.org)
+                lambda o=old: gh.req(
+                    "DELETE", f"/repos/{plan.repo}/git/refs/heads/{_q_ref(o['head']['ref'])}", plan.org
+                )
             )
 
 
@@ -1538,7 +1782,7 @@ def merge3(ours: str, base: str, theirs: str) -> tuple[str, bool]:
             f = Path(td) / name
             f.write_bytes(text.encode("utf-8"))
             files.append(str(f))
-        p = subprocess.run(["git", "merge-file", "-p", *files], capture_output=True, timeout=120)
+        p = subprocess.run(["git", "merge-file", "-p", "--", *files], check=False, capture_output=True, timeout=120)
     return p.stdout.decode("utf-8", "replace"), p.returncode != 0
 
 
@@ -1550,14 +1794,30 @@ def revert_repo(auth: Auth, org: str, args) -> Plan:
     try:
         repo = gh.req("GET", f"/repos/{plan.repo}", org)
     except GitHubError as e:
+        plan._auth_error = e.status == 401
         plan.status, plan.detail = _unreadable(e, args)
         return plan
     if repo.get("archived"):
         plan.status, plan.detail = "skipped", "repo is archived"
         return plan
+    if repo.get("disabled"):
+        plan.status, plan.detail = "skipped", "repo is disabled"
+        return plan
+    if args.apply and not auth.is_app and repo.get("permissions") and not repo["permissions"].get("push"):
+        plan.status, plan.detail = "skipped", "the token can't push to this repo"
+        return plan
     plan.repo = repo.get("full_name") or plan.repo
-    plan._default = repo["default_branch"]
-    plan._head = gh.req("GET", f"/repos/{plan.repo}/commits/{_q(plan._default)}", org)["sha"]
+    plan._default = repo.get("default_branch")
+    if not plan._default:
+        plan.status, plan.detail = "skipped", "repo is empty"
+        return plan
+    try:
+        plan._head = gh.req("GET", f"/repos/{plan.repo}/commits/{_q(plan._default)}", org)["sha"]
+    except GitHubError as e:
+        if e.status == 409 or (e.status == 404 and ("empty" in str(e).lower() or repo.get("size") == 0)):
+            plan.status, plan.detail = "skipped", "repo is empty"
+            return plan
+        raise
     mine = [
         p
         for p in gh.pages(f"/repos/{plan.repo}/pulls?state=all", org)
@@ -1573,7 +1833,9 @@ def revert_repo(auth: Auth, org: str, args) -> Plan:
         for p in open_prs:
             gh.req("PATCH", f"/repos/{plan.repo}/pulls/{p['number']}", org, {"state": "closed"})
             if tool_only(gh, plan, plan._head, p["head"]["ref"]):
-                _best_effort(lambda p=p: gh.req("DELETE", f"/repos/{plan.repo}/git/refs/heads/{p['head']['ref']}", org))
+                _best_effort(
+                    lambda p=p: gh.req("DELETE", f"/repos/{plan.repo}/git/refs/heads/{_q_ref(p['head']['ref'])}", org)
+                )
         plan.status, plan.detail = "reverted", f"closed the open update PR {nums} (it was not merged)"
         return plan
     merged = sorted((p for p in mine if p.get("merged_at")), key=lambda p: (p["merged_at"], p["number"]))
@@ -1583,7 +1845,8 @@ def revert_repo(auth: Auth, org: str, args) -> Plan:
     pr = merged[-1]
     sha10 = pr["head"]["ref"].rsplit("/", 1)[-1]
     plan._branch = REVERT_PREFIX + sha10
-    for p in gh.req("GET", f"/repos/{plan.repo}/pulls?state=all&head={_q(org)}:{_q(plan._branch)}", org) or []:
+    owner = plan.repo.split("/", 1)[0]
+    for p in gh.req("GET", f"/repos/{plan.repo}/pulls?state=all&head={_q(owner)}:{_q(plan._branch)}", org) or []:
         if p["state"] == "open":
             plan.status, plan.detail, plan.pr = "pr-open", "revert PR already open", p["html_url"]
             return plan
@@ -1636,8 +1899,9 @@ def revert_repo(auth: Auth, org: str, args) -> Plan:
         msg = f"Revert Veracode integration update {sha10}\n\nReverts #{pr['number']}.\n\n{TRAILER}: revert {sha10}\n"
         commit = commit_writes(gh, plan, plan._head, msg)
         push_branch(gh, plan, plan._branch, commit)
+        clean_title = " ".join(str(pr.get("title") or "").split())[:240]
         payload = {
-            "title": f"Revert: {pr['title']}",
+            "title": f"Revert: {clean_title}",
             "head": plan._branch,
             "base": plan._default,
             "body": revert_body(plan, pr, sha10),
@@ -1651,8 +1915,10 @@ def revert_repo(auth: Auth, org: str, args) -> Plan:
 
 def revert_body(plan: Plan, pr: dict, sha10: str) -> str:
     lines = [
-        f"Reverts #{pr['number']} (upstream `{sha10[:7]}`): files go back to how they were before that update. "
-        "Changes made after it are kept.",
+        (
+            f"Reverts #{pr['number']} (upstream `{sha10[:7]}`): files go back to how they were before that update. "
+            "Changes made after it are kept."
+        ),
         "",
     ]
     if plan.fix:
@@ -1685,7 +1951,10 @@ def split_hunks(diff: str) -> list[str]:
 
 def _cell(value: str) -> str:
     """CSV cell a spreadsheet won't run as a formula."""
-    return "'" + value if value[:1] in ("=", "+", "-", "@") else value
+    s = "" if value is None else str(value)
+    if s and (s[0] in ("=", "+", "-", "@", "\t", "\r") or s.lstrip()[:1] in ("=", "+", "-", "@")):
+        return "'" + s
+    return s
 
 
 def issues(plans: list[Plan]) -> tuple[list[tuple], dict[str, list[str]]]:
@@ -1722,11 +1991,11 @@ def write_report(plans: list[Plan], up: Upstream | None, out: Path, args) -> Pat
     by = collections.defaultdict(list)
     for p in plans:
         by[p.status].append(p)
-    when = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    when = dt.datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
     mode = "changes made" if args.apply else "dry run, nothing changed (add --apply to make the changes)"
     counts = ", ".join(f"{len(by[s])} {s}" for s in ORDER if by[s])
-    if args.revert:
-        what = "Revert of the last update"
+    if args.revert or up is None:
+        what = "Revert of the last update" if args.revert else "Upstream update"
     else:
         what = f"Upstream `{up.sha[:7]}`" if up.sha.startswith(up.ref) else f"Upstream `{up.ref}` at `{up.sha[:7]}`"
     found, todo = issues(plans)
@@ -1749,13 +2018,13 @@ def write_report(plans: list[Plan], up: Upstream | None, out: Path, args) -> Pat
 
     def row(p: Plan) -> str:
         link = f"[PR]({p.pr})" if p.pr else ""
-        cells = [p.org, p.detail or p.status, link, " ".join(sorted(todo.get(p.org, []), key=_id_order))]
+        cells = [_md_cell(p.org), _md_cell(p.detail or p.status), link, " ".join(sorted(todo.get(p.org, []), key=_id_order))]
         if am:
             a = p.auto_merge
             reason = (
                 f": {a['reason']}" if a.get("reason") and a.get("status") not in ("enabled", "would-enable") else ""
             )
-            cells.append(f"{a.get('status', '')}{reason}")
+            cells.append(_md_cell(f"{a.get('status', '')}{reason}"))
         return "| " + " | ".join(cells) + " |"
 
     head = "| Org | Result | PR | To do |" + (" Auto-merge |" if am else "")
@@ -1795,19 +2064,19 @@ def write_report(plans: list[Plan], up: Upstream | None, out: Path, args) -> Pat
                 f"Orgs: {', '.join(orgs)}. Example file: [{example}]({urllib.parse.quote(example)})",
                 "",
             ]
-            block = ["```diff", text, "```", ""]
+            fence = _fence(text)
+            block = [f"{fence}diff", text, fence, ""]
             if changed > 40:
                 block = [f"<details><summary>diff ({changed} changed lines, also in {i}.diff)</summary>", "", *block]
                 block += ["</details>", ""]
             lines += block
-            (out / f"{i}.diff").write_text(text + NL, encoding="utf-8", newline="")
+            _write_atomic(out / f"{i}.diff", text + NL)
         for p in plans:  # each org's customized file as the PR leaves it, to edit
             for f in p.not_applied:
                 text = getattr(p, "_kept_texts", {}).get(f)
                 if text is not None:
-                    dest = files / p.org / f
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    dest.write_text(text, encoding="utf-8", newline="")
+                    dest = _safe_child(files, p.org, f)
+                    _write_atomic(dest, text)
     notes = collections.defaultdict(list)
     for p in plans:
         for x in p.notes:
@@ -1819,32 +2088,33 @@ def write_report(plans: list[Plan], up: Upstream | None, out: Path, args) -> Pat
     if errors:
         lines += ["## Errors", "", *(f"- {p.org}: {p.detail}" for p in errors), ""]
     report = out / "report.md"
-    report.write_text(NL.join(lines), encoding="utf-8", newline="")
+    _write_atomic(report, NL.join(lines))
 
     pr_of = {p.org: p.pr for p in plans}
     kinds = {"F": "fix before merging", "C": "check", "N": "upstream change not applied"}
-    with (out / "actions.csv").open("w", encoding="utf-8", newline="") as fh:
-        w = csv.writer(fh)
-        w.writerow(["org", "id", "kind", "file", "item", "pr"])
-        for i, kind, f, text, orgs in found:
-            item = (
-                text
-                if kind != "N"
-                else f"apply {i}.diff" + (f" (risky: {', '.join(risky(text))})" if risky(text) else "")
-            )
-            for o in orgs:
-                w.writerow([_cell(x) for x in (o, i, kinds[kind], f, item, pr_of.get(o, ""))])
+    buf = io.StringIO()
+    w = csv.writer(buf, lineterminator="\n")
+    w.writerow(["org", "id", "kind", "file", "item", "pr"])
+    for i, kind, f, text, orgs in found:
+        item = (
+            text
+            if kind != "N"
+            else f"apply {i}.diff" + (f" (risky: {', '.join(risky(text))})" if risky(text) else "")
+        )
+        for o in orgs:
+            w.writerow([_cell(x) for x in (o, i, kinds[kind], f, item, pr_of.get(o, ""))])
+    _write_atomic(out / "actions.csv", buf.getvalue())
 
     data = [{k: v for k, v in dataclasses.asdict(p).items() if k not in ("writes", "diffs")} for p in plans]
     for d in data:
         d["todo"] = sorted(todo.get(d["org"], []), key=_id_order)
     meta = {"upstream": up.sha if up else None, "version": __version__, "applied": args.apply}
     items = [{"id": i, "kind": kinds[k], "file": f, "item": t, "orgs": o} for i, k, f, t, o in found]
-    (out / "report.json").write_text(json.dumps({**meta, "items": items, "repos": data}, indent=2), encoding="utf-8")
+    _write_atomic(out / "report.json", json.dumps({**meta, "items": items, "repos": data}, indent=2))
     for p in plans:
         if p.diffs:
             name = f"{p.org}.revert.patch" if args.revert else f"{p.org}.patch"
-            (out / name).write_text("".join(p.diffs.values()), encoding="utf-8", newline="")
+            _write_atomic(_safe_child(out, name), "".join(p.diffs.values()))
     return report
 
 
@@ -1900,6 +2170,11 @@ def parse_args(argv=None):
     ap.add_argument("--assign-drafts", nargs="+", default=[], metavar="USER", help="assign PRs that need fixes")
     ap.add_argument("--repo-name", default="veracode", help="integration repo name (default: veracode)")
     ap.add_argument("--out", "--out-dir", default="upstream-report", help="report folder (default: upstream-report)")
+    ap.add_argument(
+        "--resume-from",
+        metavar="PATH",
+        help="prior report.json (or report folder); skips terminal orgs and preserves prior entries",
+    )
     ap.add_argument("--upstream", default=UPSTREAM, help=argparse.SUPPRESS)
     ap.add_argument(
         "--api", "--api-base", default="https://api.github.com", help="API URL (GHE.com: https://api.SUBDOMAIN.ghe.com)"
@@ -1910,25 +2185,81 @@ def parse_args(argv=None):
     args.auto_merge = args.auto_merge or args.allow_auto_merge
     args.orgs, args.exclude_orgs = _split(args.orgs), _split(args.exclude_orgs)
     args.reviewers, args.assign_drafts = _split(args.reviewers), _split(args.assign_drafts)
+    if args.dry_run and args.apply:
+        ap.error("--dry-run can't be combined with --apply")
     if not args.api.startswith("https://"):
         ap.error("--api must be https")
+    if not _valid_repo(args.repo_name):
+        ap.error(f"invalid --repo-name: {args.repo_name!r}")
+    if args.ref.startswith("-") or any(c.isspace() for c in args.ref):
+        ap.error(f"invalid --ref: {args.ref!r}")
+    if args.upstream.startswith("-"):
+        ap.error(f"invalid --upstream: {args.upstream!r}")
     if args.revert and args.auto_merge:
         ap.error("--revert can't be combined with --auto-merge")
     return args
 
 
+def _plan_from_dict(raw: dict) -> Plan:
+    fields = {f.name for f in dataclasses.fields(Plan) if f.name not in ("writes", "diffs")}
+    kwargs = {k: v for k, v in raw.items() if k in fields}
+    return Plan(**kwargs)
+
+
+def _load_resume(path_str: str, args, up: Upstream | None) -> tuple[dict[str, Plan], set[str]]:
+    src = Path(path_str)
+    if src.is_dir():
+        src = src / "report.json"
+    try:
+        doc = json.loads(src.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise RuntimeError(f"can't read --resume-from {src}: {e}") from None
+    if not isinstance(doc, dict) or not isinstance(doc.get("repos"), list):
+        raise TypeError(f"invalid --resume-from report format: {src}")
+    if args.apply and doc.get("applied") is False:
+        raise RuntimeError(f"can't resume an --apply run from dry-run report {src}")
+    if up is not None and doc.get("upstream") and doc["upstream"] != up.sha and not args.force:
+        raise RuntimeError(
+            f"prior report {src} is for upstream {doc['upstream'][:7]}, not {up.sha[:7]} (use --ref or --force)"
+        )
+    prior: dict[str, Plan] = {}
+    terminal: set[str] = set()
+    for entry in doc["repos"]:
+        if not isinstance(entry, dict) or not entry.get("org"):
+            continue
+        p = _plan_from_dict(entry)
+        key = p.org.lower()
+        prior[key] = p
+        if p.status in TERMINAL_STATUSES:
+            terminal.add(key)
+    return prior, terminal
+
+
 def main(argv=None) -> int:
     args = parse_args(argv)
-    auth = Auth(args.api)
+    auth = Auth(args.api, read_only=not args.apply)
     if args.apply and (missing := auth.missing_scopes()):
         print(f"The token is missing scope(s): {', '.join(missing)}", file=sys.stderr)
         return 2
     orgs = list(args.orgs)
     if args.orgs_file:
-        lines = Path(args.orgs_file).read_text(encoding="utf-8").splitlines()
+        try:
+            lines = Path(args.orgs_file).read_text(encoding="utf-8").splitlines()
+        except OSError as e:
+            print(f"Can't read --orgs-file: {e}", file=sys.stderr)
+            return 2
         orgs += [x.split("#", 1)[0].strip() for x in lines if x.split("#", 1)[0].strip()]
+    if not orgs:
+        try:
+            orgs = auth.all_orgs()
+        except GitHubError as e:
+            print(f"Can't list orgs: {e}", file=sys.stderr)
+            return 2
     found: dict[str, str] = {}
-    for o in orgs or auth.all_orgs():
+    for o in orgs:
+        if not _valid_org(o):
+            print(f"Invalid org name: {o!r}", file=sys.stderr)
+            return 2
         found.setdefault(o.lower(), o)
     skip = {o.lower() for o in args.exclude_orgs}
     orgs = [o for k, o in found.items() if k not in skip]
@@ -1937,6 +2268,31 @@ def main(argv=None) -> int:
         return 2
     work = Path(tempfile.mkdtemp(prefix="vus-"))
     up = None
+    prior_plans: dict[str, Plan] = {}
+    plans_by_org: dict[str, Plan] = {}
+    stop_event = threading.Event()
+    stop_state: dict[str, str | bool | None] = {"sig": None, "auth": False}
+
+    def _on_sigterm(_signum, _frame):
+        stop_state["sig"] = "SIGTERM"
+        stop_event.set()
+
+    prev_sigterm = None
+    try:
+        prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
+    except (ValueError, OSError, AttributeError):
+        prev_sigterm = None
+
+    def _flush_partial(reason: str) -> None:
+        merged = list(plans_by_org.values())
+        if not merged:
+            return
+        try:
+            report = write_report(merged, up, Path(args.out), args)
+            print(f"\n{reason}: partial report saved to {report} ({len(merged)} orgs)", file=sys.stderr)
+        except OSError as e:
+            print(f"\n{reason}: could not save partial report: {e}", file=sys.stderr)
+
     try:
         if not args.revert:
             print(f"Reading upstream {args.ref} ...", flush=True)
@@ -1945,11 +2301,27 @@ def main(argv=None) -> int:
             except (RuntimeError, subprocess.SubprocessError) as e:
                 print(f"Can't read upstream: {e}", file=sys.stderr)
                 return 2
+        terminal_orgs: set[str] = set()
+        if args.resume_from:
+            try:
+                prior_plans, terminal_orgs = _load_resume(args.resume_from, args, up)
+            except (RuntimeError, TypeError) as e:
+                print(f"Resume error: {e}", file=sys.stderr)
+                return 2
+            plans_by_org.update(prior_plans)
+            run_orgs = [o for o in orgs if o.lower() not in terminal_orgs]
+            skipped_resume = len(orgs) - len(run_orgs)
+            if skipped_resume:
+                print(f"Resuming: skipping {skipped_resume} org(s) with terminal outcomes.", flush=True)
+        else:
+            run_orgs = list(orgs)
         what = "revert" if args.revert else f"upstream {up.ref} at {up.sha[:7]}"
-        print(f"{what}: {len(orgs)} org(s), {'making changes' if args.apply else 'dry run'}.", flush=True)
+        print(f"{what}: {len(run_orgs)} org(s) to run, {'making changes' if args.apply else 'dry run'}.", flush=True)
         inputs = ActionInputs(auth.gh)
 
         def one(org):
+            if stop_event.is_set():
+                return None
             plan = Plan(org, f"{org}/{args.repo_name}")
             try:
                 if args.revert:
@@ -1968,23 +2340,63 @@ def main(argv=None) -> int:
                         "would close older update PR " + ", ".join(f"#{p['number']}" for p in plan._older)
                     )
                 return plan
-            except Exception as e:  # one repo failing never stops the others
+            except Exception as e:  # noqa: BLE001  one repo failing never stops the others
+                if isinstance(e, GitHubError) and e.status == 401:
+                    plan._auth_error = True
                 plan.status, plan.detail = "error", str(e)[:300]
                 return plan
 
-        plans = []
         with cf.ThreadPoolExecutor(max(1, min(args.workers, 16))) as ex:
-            for plan in ex.map(one, orgs):
-                plans.append(plan)
-                am = f" | auto-merge: {plan.auto_merge['status']}" if plan.auto_merge else ""
-                print(f"  {plan.org:<30} {plan.detail or plan.status}{am} {plan.pr}", flush=True)
+            pending = {ex.submit(one, o): o for o in run_orgs}
+            try:
+                while pending:
+                    if stop_event.is_set():
+                        for fut in pending:
+                            fut.cancel()
+                        break
+                    done, _ = cf.wait(pending, timeout=0.25, return_when=cf.FIRST_COMPLETED)
+                    for fut in done:
+                        pending.pop(fut, None)
+                        plan = fut.result()
+                        if plan is None:
+                            continue
+                        plans_by_org[plan.org.lower()] = plan
+                        am = f" | auto-merge: {plan.auto_merge['status']}" if plan.auto_merge else ""
+                        print(f"  {plan.org:<30} {plan.detail or plan.status}{am} {plan.pr}", flush=True)
+                        if getattr(plan, "_auth_error", False):
+                            stop_state["auth"] = True
+                            stop_event.set()
+                            for rem in pending:
+                                rem.cancel()
+                            break
+            except KeyboardInterrupt:
+                stop_state["sig"] = "SIGINT"
+                stop_event.set()
+                for fut in pending:
+                    fut.cancel()
+                _flush_partial("Interrupted")
+                return 130
+
+        if stop_state["sig"] == "SIGTERM":
+            _flush_partial("Terminated")
+            return 143
+        if stop_state["auth"]:
+            _flush_partial("Authentication failed (HTTP 401)")
+            return 2
+
+        plans = list(plans_by_org.values())
         report = write_report(plans, up, Path(args.out), args)
         print(f"\nReport: {report}  ({auth.gh.calls} API calls)")
         return 1 if any(p.status == "error" for p in plans) else 0
     except KeyboardInterrupt:
-        print("Interrupted.", file=sys.stderr)
+        _flush_partial("Interrupted")
         return 130
     finally:
+        if prev_sigterm is not None:
+            try:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+            except (ValueError, OSError, AttributeError):
+                pass
 
         def unlock(func, path, _):  # git object files are read-only on Windows
             os.chmod(path, 0o700)
