@@ -194,11 +194,3 @@ An `N` item is keyed on upstream's change alone, so orgs that customized the sam
 | `Resource protected by organization SAML enforcement` | Authorize the token for that org's SSO |
 | `Allow auto-merge is off in this repo` | Turn it on in the repo settings, or use `--allow-auto-merge` |
 | `the PR can already merge ... merge it by hand` | Nothing is pending on the PR (no required checks or reviews), so GitHub can't queue it |
-
-## Moving from 3.x
-
-4.0 keeps the same marker file, branch names and labels, so PRs opened by 3.x are recognised (left open, or refreshed with `--force`). The differences:
-
-- Dry run is the default; `--apply` makes changes.
-- Customized files are no longer 3-way merged, so there are no conflicts. Upstream changes that 3.x merged into them are listed instead.
-- Removed: `--adopt-new-defaults` (changed defaults show as not applied), `--report` (the report always goes to `--out`), `--branch-prefix`, `--title`, `--git-timeout`, `-v`, the 3.x per-repo CSV report (replaced by `actions.csv`), and effort levels.
