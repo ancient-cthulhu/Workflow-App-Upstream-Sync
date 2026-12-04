@@ -8,6 +8,8 @@ veracode.yml, new settings). Every other upstream change to them is listed in th
     python veracode_upstream_sync.py --orgs my-org            # dry run: writes upstream-report/report.md
     python veracode_upstream_sync.py --orgs my-org --apply    # opens the pull requests
 
+Credentials: GITHUB_APP_ID + GITHUB_APP_PRIVATE_KEY (GitHub App, a token per org), else GH_TOKEN / gh auth.
+
 Community tool, not an official Veracode product.
 """
 
@@ -146,25 +148,97 @@ class GitHub:
 
 
 class Auth:
-    """GH_TOKEN / GITHUB_TOKEN, else the `gh auth login` session."""
-
-    is_app = False
+    """A token per org: GitHub App installation tokens (GITHUB_APP_ID + GITHUB_APP_PRIVATE_KEY),
+    else GH_TOKEN / GITHUB_TOKEN / the `gh auth login` session."""
 
     def __init__(self, api: str):
-        self.token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or _gh_token()
-        if not self.token:
-            print("No credentials: set GH_TOKEN, or run `gh auth login`.", file=sys.stderr)
-            raise SystemExit(2)
+        self.app_id = (os.environ.get("GITHUB_APP_ID") or "").strip()
+        key = os.environ.get("GITHUB_APP_PRIVATE_KEY") or ""
+        self.token = None
+        self.cache: dict[str, tuple[str, float]] = {}
+        self.lock = threading.Lock()
+        if self.app_id or key:
+            if not (self.app_id and key):
+                print(
+                    "Set both GITHUB_APP_ID and GITHUB_APP_PRIVATE_KEY (or neither, to use a token).", file=sys.stderr
+                )
+                raise SystemExit(2)
+            if os.path.isfile(key.strip()):
+                key = Path(key.strip()).read_text(encoding="utf-8")
+            self.key = key.replace("\\n", "\n")
+            if "PRIVATE KEY" not in self.key:
+                print("GITHUB_APP_PRIVATE_KEY must be a PEM private key or the path to a .pem file.", file=sys.stderr)
+                raise SystemExit(2)
+            try:
+                import jwt  # noqa: F401  (PyJWT)
+            except ImportError:
+                print('GitHub App auth needs PyJWT: pip install "PyJWT[crypto]>=2.15.1"', file=sys.stderr)
+                raise SystemExit(2) from None
+        else:
+            self.token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or _gh_token()
+            if not self.token:
+                print(
+                    "No credentials: set GITHUB_APP_ID and GITHUB_APP_PRIVATE_KEY, set GH_TOKEN, or run `gh auth login`.",
+                    file=sys.stderr,
+                )
+                raise SystemExit(2)
         self.gh = GitHub(self.for_org, api)
 
+    @property
+    def is_app(self) -> bool:
+        return self.token is None
+
+    def _jwt(self) -> str:
+        import jwt
+
+        now = int(time.time())
+        try:
+            return jwt.encode({"iat": now - 60, "exp": now + 540, "iss": self.app_id}, self.key, algorithm="RS256")
+        except (ValueError, TypeError, jwt.PyJWTError) as e:
+            raise GitHubError(0, f"can't sign with GITHUB_APP_PRIVATE_KEY: {e}") from None
+
     def for_org(self, org: str | None) -> str | None:
-        return self.token
+        if not self.is_app:
+            return self.token
+        if org is None:
+            return None  # public reads
+        with self.lock:
+            tok, exp = self.cache.get(org.lower(), ("", 0))
+            if tok and exp - time.time() > 600:
+                return tok
+            try:
+                inst = self.gh.req("GET", f"/orgs/{org}/installation", token=self._jwt())
+            except GitHubError as e:
+                if e.status == 404:
+                    raise GitHubError(0, "the GitHub App isn't installed on this org", skip=True) from None
+                if e.status == 401:
+                    raise GitHubError(
+                        401, f"{e} (check GITHUB_APP_ID matches the private key, and the clock)"
+                    ) from None
+                raise
+            if inst.get("suspended_at"):
+                raise GitHubError(0, "the GitHub App is suspended on this org", skip=True)
+            data = self.gh.req("POST", f"/app/installations/{inst['id']}/access_tokens", token=self._jwt())
+            expires = dt.datetime.fromisoformat(data["expires_at"].replace("Z", "+00:00")).timestamp()
+            self.cache[org.lower()] = (data["token"], expires)
+            return data["token"]
 
     def all_orgs(self) -> list[str]:
-        return sorted(o["login"] for o in self.gh.pages("/user/orgs"))
+        if not self.is_app:
+            return sorted(o["login"] for o in self.gh.pages("/user/orgs"))
+        out, page = [], 1
+        while True:
+            data = self.gh.req("GET", f"/app/installations?per_page=100&page={page}", token=self._jwt())
+            out += data
+            if len(data) < 100:
+                break
+            page += 1
+        return sorted(i["account"]["login"] for i in out if i.get("target_type") == "Organization")
 
     def missing_scopes(self) -> list[str]:
-        """Classic tokens list their scopes in X-OAuth-Scopes; fine-grained tokens send none."""
+        """Classic tokens list their scopes in X-OAuth-Scopes; fine-grained tokens and Apps send none."""
+        if self.is_app:
+            return []
         r = urllib.request.Request(self.gh.api + "/user", headers={"Authorization": f"Bearer {self.token}"})
         try:
             with urllib.request.urlopen(r, timeout=30) as resp:

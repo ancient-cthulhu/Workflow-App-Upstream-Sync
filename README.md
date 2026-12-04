@@ -23,6 +23,8 @@ Python 3.10+ and git.
 pip install -r requirements.txt
 ```
 
+PyJWT is only needed for GitHub App auth.
+
 ## Quickstart
 
 ```
@@ -149,16 +151,38 @@ Later runs skip a reverted or declined upstream commit; `--force` proposes it ag
 
 ## Credentials
 
+### GitHub App (multi-org)
+
+```bash
+export GITHUB_APP_ID=123456          # the App ID or Client ID
+export GITHUB_APP_PRIVATE_KEY=path/to/app.private-key.pem
+```
+
+`GITHUB_APP_PRIVATE_KEY` takes a path to the `.pem` file, the PEM text, or the PEM on one line with `\n`. Each org gets its own installation token (1 hour, renewed 10 minutes before expiry). Orgs where the App isn't installed, or is suspended, are reported as `skipped`; the run continues. Without `--orgs`, every org the App is installed on is used. Commits and PRs are authored by the App's bot.
+
+The variables are read from the environment only: with a `.env` file, run `set -a; source .env; set +a` first.
+
+| Permission (repository) | Access | Why |
+|---|---|---|
+| Contents | Read and write | read the repo, create the update commit and branch |
+| Pull requests | Read and write | open, label, close and auto-merge PRs |
+| Workflows | Read and write | change files under `.github/workflows/` |
+| Metadata | Read | required by GitHub |
+| Secrets, Variables | Read | secret and variable checks (optional) |
+| Administration | Read; Read and write for `--allow-auto-merge` | Actions policy check (optional), the Allow auto-merge setting |
+
+Without the optional permissions, those checks become **Check** items instead of failing.
+
+### Token (when the App variables aren't set)
+
 `GH_TOKEN` or `GITHUB_TOKEN`, else the `gh auth login` session.
 
 | Token | Needs |
 |---|---|
 | Classic PAT | `repo` and `workflow` (checked before `--apply`); `read:org` to list orgs without `--orgs` |
-| Fine-grained PAT | On the `veracode` repos: Contents, Pull requests and Workflows read and write; Metadata read. Optional: Secrets and Variables read (secret checks), Administration read (Actions policy check), Administration write (`--allow-auto-merge`) |
+| Fine-grained PAT | The repository permissions in the table above |
 
-Without the optional permissions, those checks become **Check** items instead of failing. SAML SSO orgs need the token authorized for them.
-
-A GitHub App version (installation tokens per org from an App ID and private key) is on the [`feat/multi-org-github-app-auth`](../../tree/feat/multi-org-github-app-auth) branch.
+SAML SSO orgs need the token authorized for them.
 
 ## Output
 
